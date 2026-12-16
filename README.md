@@ -317,4 +317,4 @@ Register an account on the login screen (stored locally in `users.json`), then u
 
 ## License
 
-Developed at the Institute for Materials Research (IMFAA), Aalen University. License details will be finalized with the December 20 public release.
+ License details will be finalized with the December 20 public release.
