@@ -1,0 +1,152 @@
+version: '3.8'
+
+services:
+  # --- Service 1: Ollama Backend (Unchanged) ---
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ollama
+    ports:
+      - "8900:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+      - chat_uploaded_images:/tmp/uploaded_chat_images:rw
+      - extracted_kb_images:/app/extracted_images:rw
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list || exit 1"]
+      interval: 30s
+      timeout: 20s
+      retries: 5
+      start_period: 60s
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    environment:
+      - OLLAMA_HOST=0.0.0.0:11434
+      - MODEL=gemma4:31b
+      - TEXT_EMBEDDING_MODEL=qwen3-embedding:8b
+
+  # --- Service 2: Qdrant Vector Database (Unchanged - for text docs) ---
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: qdrant_db
+    ports:
+      - "6333:6333" # REST API
+      - "6334:6334" # gRPC
+    volumes:
+      - ./qdrant_storage:/qdrant/storage
+    restart: unless-stopped
+
+  # --- Service 2.5: Qdrant Vision Database (NEW - strictly for images) ---
+  qdrant_vision:
+    image: qdrant/qdrant:latest
+    container_name: qdrant_vision_db
+    ports:
+      - "6335:6333" # Mapped to 6335 on host to avoid conflict with main Qdrant
+      - "6336:6334" # gRPC
+    volumes:
+      - ./qdrant_vision_storage:/qdrant/storage
+    restart: unless-stopped
+
+  # --- Service 3: Chatbot App (UPDATED HOST PORT TO 8080) ---
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: gemma_chatbot
+    ports:
+      - "8080:8501" # CHANGED: Uses standard dev port 8080 on your host to avoid Windows conflicts
+    volumes:
+      - .:/app
+      - ./users.json:/app/users.json
+      - ./documents/professor_docs:/app/documents/professor_docs
+      - ./documents/shared_docs:/app/documents/shared_docs
+      - chat_uploaded_images:/tmp/uploaded_chat_images:rw
+      - extracted_kb_images:/app/extracted_images:rw
+      # --- NEW: Mount the Windows image folder to the app container ---
+      - "D:/Prithu/New LLM/LLM/images:/app/data/vision_images"
+      # --- NEW: Mount the Windows Logo folder for the UI ---
+      - "D:/Prithu/New LLM/LLM/Logo:/app/Logo"
+    environment:
+      - OLLAMA_HOST=http://ollama:11434
+      - MODEL=gemma4:31b
+      - TEXT_EMBEDDING_MODEL=qwen3-embedding:8b
+      - QDRANT_HOST=qdrant
+      - QDRANT_PORT=6333
+      - PROF_DOCS_PATH=/app/documents/professor_docs
+      - SHARED_DOCS_PATH=/app/documents/shared_docs
+      - PERSISTENT_EXTRACTED_IMAGES_DIR=/app/extracted_images
+      - USERS_FILE=/app/users.json
+      - VISION_QDRANT_HOST=qdrant_vision
+      - VISION_QDRANT_PORT=6333
+      - VISION_DATA_PATH=/app/data/vision_images
+      - ELSEVIER_API_KEY=1ef0acef9
+      - SEMANTIC_SCHOLAR_API_KEY=s2k-vnpXQcSRqFPiy3UbDhhx0bTI
+    depends_on:
+      ollama:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+      # --- NEW: Make sure Vision DB starts before the app ---
+      qdrant_vision: 
+        condition: service_started
+    command: streamlit run main.py --server.port 8501 --server.address 0.0.0.0 --server.enableCORS false --server.enableXsrfProtection false
+
+  # --- Service 4: Vision Search App (Port 8902) (Unchanged) ---
+  vision_search:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: gemma_vision_search
+    ports:
+      - "8902:8502" # Exposes vision search to your workstation network on port 8902
+    volumes:
+      - .:/app
+      # UPDATED path to your new Windows folder mapping to /app/data/vision_images
+      - "D:/Prithu/New LLM/LLM/images:/app/data/vision_images" 
+    environment:
+      - OLLAMA_HOST=http://ollama:11434
+      - MODEL=gemma4:31b
+      - VISION_QDRANT_HOST=qdrant_vision
+      - VISION_QDRANT_PORT=6333  # Uses the internal port 6333 of the qdrant_vision container
+      - VISION_DATA_PATH=/app/data/vision_images
+      - LOG_FILE=/app/processed_images_log.jsonl
+    depends_on:
+      ollama:
+        condition: service_healthy
+      qdrant_vision: # Now depends on the isolated vision database
+        condition: service_started
+    command: streamlit run vision_app.py --server.port 8502 --server.address 0.0.0.0 --server.enableCORS false --server.enableXsrfProtection false
+
+  # --- Service 5: Background Document Ingestor (Unchanged) ---
+  document_ingestor:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: gemma_ingestor_worker
+    volumes:
+      - .:/app
+      - ./documents/professor_docs:/app/documents/professor_docs
+      - ./documents/shared_docs:/app/documents/shared_docs
+      - extracted_kb_images:/app/extracted_images:rw
+    environment:
+      - OLLAMA_HOST=http://ollama:11434
+      - MODEL=gemma4:31b
+      - TEXT_EMBEDDING_MODEL=qwen3-embedding:8b
+      - QDRANT_HOST=qdrant
+      - QDRANT_PORT=6333
+    depends_on:
+      ollama:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+    command: python watcher.py
+
+# --- Global Volumes ---
+volumes:
+  ollama_data:
+  chat_uploaded_images:
+  extracted_kb_images:
